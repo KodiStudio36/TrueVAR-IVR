@@ -24,6 +24,12 @@ class MainWindow(QMainWindow):
 
         self.last_replay_time = 0.0
         self.last_record_time = 0.0
+        self.last_mirror_time = 0.0
+
+        # External screen state (pushed by the core) and whether we've asked
+        # the livestream for a close-up of the replay.
+        self.is_mirror = False
+        self.closeup_active = False
 
         # Apply the shared modern dark theme app-wide
         self.setStyleSheet(APP_STYLESHEET)
@@ -46,6 +52,7 @@ class MainWindow(QMainWindow):
         self.screen_manager.toggle_recording_signal.connect(self.toggle_recording)
         self.screen_manager.start_recording_signal.connect(self.start_recording)
         self.screen_manager.stop_recording_signal.connect(self.stop_recording)
+        self.screen_manager.mirror_changed_signal.connect(self.update_screen_indicator)
 
         self.delayed_stop_timer = QTimer(self)
         self.delayed_stop_timer.setSingleShot(True)
@@ -71,8 +78,6 @@ class MainWindow(QMainWindow):
         """)
         self.screen_indicator_label.setVisible(False) # Start hidden
         
-        # TODO: self.update_screen_indicator when changing external screen
-
         self.toast_label = QLabel("", self)
         self.toast_label.setAlignment(Qt.AlignCenter)
         self.toast_label.setFont(QFont("Segoe UI", 13, QFont.DemiBold))
@@ -117,7 +122,6 @@ class MainWindow(QMainWindow):
 
                 elif self.current_screen == 2:
                     self.hide_replay()
-                    # TODO: Go to basic external screen
 
                 self.last_replay_time = current_time
 
@@ -131,8 +135,11 @@ class MainWindow(QMainWindow):
                 self.show_toast_message("Manual recording disabled (Auto-Record is ON)")
 
         if key_sequence == QKeySequence(self.key_bind_manager.toggle_external_screen_key):
-            # TODO: Toggle external screen
-            pass
+            # Mirror <-> extended on the external screen. The core answers with
+            # mirror_changed, which updates the badge and the livestream closeup.
+            if current_time - self.last_mirror_time >= 1.0:
+                self.hub.toggle_external_screen()
+                self.last_mirror_time = current_time
                 
         if key_sequence == QKeySequence(self.key_bind_manager.next_camera_key) and self.current_screen == 2:
             self.replay_screen.next_page()
@@ -177,6 +184,7 @@ class MainWindow(QMainWindow):
 
             # emit start of ivr
             self.screen_manager.notify_replay_opened()
+            self.update_closeup()
         else:
             self.show_toast_message("Video Replay can't be open without recording")
 
@@ -188,6 +196,7 @@ class MainWindow(QMainWindow):
 
         # emit end of ivr
         self.screen_manager.notify_replay_closed()
+        self.update_closeup()
 
     def toggle_recording(self):
         if not self.camera_manager.is_recording:
@@ -219,12 +228,20 @@ class MainWindow(QMainWindow):
 
     @pyqtSlot(bool)
     def update_screen_indicator(self, is_mirror):
-        """Show or hide the 'Showing to coaches' indicator."""
+        """Show or hide the 'Mirroring the screen' indicator."""
+        self.is_mirror = is_mirror
         self.screen_indicator_label.setVisible(is_mirror)
+        self.resizeEvent(None)   # badge size/position depends on visibility
+        self.update_closeup()
 
-        if is_mirror and self.current_screen == 2:
-            # TODO: emit closeup of ivr
-            pass
+    def update_closeup(self):
+        """Livestream close-up of the replay while it is shown to the coaches:
+        on when the screen is mirrored AND the replay is open, off otherwise.
+        Only sends when the state actually changes."""
+        want = self.is_mirror and self.current_screen == 2
+        if want != self.closeup_active:
+            self.closeup_active = want
+            self.hub.set_livestream_closeup(want)
 
     def resizeEvent(self, event):
         """Repositions the indicator label when the window size changes."""
@@ -260,6 +277,10 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(2000, lambda: self.toast_label.setVisible(False))
 
     def closeEvent(self, event):
+        # Don't leave the livestream stuck on the close-up
+        if self.closeup_active:
+            self.hub.set_livestream_closeup(False)
+            self.closeup_active = False
         # Stop all video streams on exit
         self.camera_manager.stop()
         self.settings_screen.stop()
