@@ -1,5 +1,9 @@
+import logging
+
 from PyQt5.QtCore import QObject, pyqtSignal
 from app.injector import singleton, Injector
+
+log = logging.getLogger(__name__)
 
 
 @singleton
@@ -8,6 +12,13 @@ class MainManager(QObject):
 
     Inbound WS events  →  Qt signals  →  MainWindow slots
     CameraManager state  →  outbound WS events  →  core app
+
+    Outbound commands (core publishes them as ivr.<event> on its bus):
+        toggle_external_screen — external screen toggles mirror ↔ extended
+        livestream_closeup   — {"active": bool} close-up on the livestream
+
+    Inbound state:
+        mirror_changed       — {"is_mirror": bool} → mirror_changed_signal
     """
 
     # UI navigation
@@ -20,6 +31,9 @@ class MainManager(QObject):
     toggle_recording_signal = pyqtSignal()
     start_recording_signal  = pyqtSignal()
     stop_recording_signal   = pyqtSignal()
+
+    # External screen state pushed by the core
+    mirror_changed_signal = pyqtSignal(bool)
 
     _INBOUND_EVENT_MAP = {
         'start_recording':  'start_recording_signal',
@@ -41,6 +55,8 @@ class MainManager(QObject):
         self._ws.event_received.connect(self._on_ws_event)
         self._ws.settings_received.connect(self._on_ws_settings)
 
+        self.is_mirror = False
+
         # Mirror recording state to the core automatically
         cam: CameraManager = Injector.find(CameraManager)
         cam.is_recording_stream.connect(self._on_recording_changed)
@@ -48,6 +64,11 @@ class MainManager(QObject):
     # ------------------------------------------------------------------ inbound
 
     def _on_ws_event(self, event_name: str, data: dict):
+        if event_name == 'mirror_changed':
+            self.is_mirror = bool((data or {}).get('is_mirror', False))
+            self.mirror_changed_signal.emit(self.is_mirror)
+            return
+
         signal_attr = self._INBOUND_EVENT_MAP.get(event_name)
         if signal_attr:
             getattr(self, signal_attr).emit()
@@ -83,6 +104,10 @@ class MainManager(QObject):
     def notify_error(self, message: str):
         self._ws.send_event('error', {'message': message})
 
+    def toggle_external_screen(self):
+        """Sent when toggle_external_screen_key is pressed. The core's external
+        screen toggles mirroring; the new state comes back as mirror_changed."""
+        self._ws.send_event('toggle_external_screen')
 
-import logging
-log = logging.getLogger(__name__)
+    def set_livestream_closeup(self, active: bool):
+        self._ws.send_event('livestream_closeup', {'active': bool(active)})
