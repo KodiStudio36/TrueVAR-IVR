@@ -7,12 +7,16 @@ from interface.settings_screen import SettingsScreen
 from interface.replay_screen import ReplayScreen
 from interface.styles import APP_STYLESHEET, COLORS
 from time import time
+import logging
 
 from app.injector import Injector
 from app.key_bind_manager import KeyBindManager
 from app.main_manager import MainManager
 from app.camera_manager import CameraManager
-from app.main_manager import MainManager
+
+log = logging.getLogger(__name__)
+
+SCREEN_NAMES = {0: "main", 1: "settings", 2: "replay"}
 
 class MainWindow(QMainWindow):
     def __init__(self):
@@ -162,21 +166,49 @@ class MainWindow(QMainWindow):
         if key_sequence == QKeySequence(self.key_bind_manager.reset_zoom_key) and self.current_screen == 2:
             self.replay_screen.videoWidget.zoom_reset()
 
+    # Every screen/recording action below can be reached from the keyboard AND
+    # from a core WebSocket command (start_recording on START_FIGHT, show_replay
+    # on the scoreboard's IVR request, ...). The WS path has no debounce and no
+    # screen check of its own, so each action validates the current state and
+    # logs what it did or why it refused.
+
+    def _state(self):
+        return (f"screen={SCREEN_NAMES.get(self.current_screen, self.current_screen)} "
+                f"recording={self.camera_manager.is_recording} segment={self.camera_manager.segments}")
+
     def show_settings(self):
+        if self.current_screen == 2:
+            # Settings on top of an open replay left the replay "open" forever:
+            # replay_closed was never sent and recording never resumed.
+            log.warning(f"show_settings refused: replay is open ({self._state()})")
+            self.show_toast_message("Close the replay first")
+            return
         if not self.camera_manager.is_recording:
+            log.info(f"show_settings ({self._state()})")
             self.settings_screen.start()
             self.stacked_widget.setCurrentWidget(self.settings_screen)
             self.current_screen = 1
         else:
+            log.info(f"show_settings refused: recording ({self._state()})")
             self.show_toast_message("Settings can't be open while recording")
 
     def hide_settings(self):
+        if self.current_screen != 1:
+            # From WS this used to jump from the replay to main without resuming
+            # recording or telling the core the replay closed.
+            log.warning(f"hide_settings ignored: settings not open ({self._state()})")
+            return
+        log.info(f"hide_settings ({self._state()})")
         self.settings_screen.stop()
         self.show_main()
         self.current_screen = 0
 
     def show_replay(self):
+        if self.current_screen == 2:
+            log.info(f"show_replay ignored: already open ({self._state()})")
+            return
         if self.camera_manager.is_recording:
+            log.info(f"show_replay ({self._state()})")
             self.camera_manager.stop_cameras()
             self.replay_screen.start()
             self.stacked_widget.setCurrentWidget(self.replay_screen)
@@ -186,11 +218,21 @@ class MainWindow(QMainWindow):
             self.screen_manager.notify_replay_opened()
             self.update_closeup()
         else:
+            log.warning(f"show_replay refused: not recording ({self._state()})")
             self.show_toast_message("Video Replay can't be open without recording")
 
     def hide_replay(self):
+        if self.current_screen != 2:
+            # Previously a stray hide_replay started a SECOND recording pipeline on
+            # top of the running one (old one leaked, kept recording/holding shm).
+            log.warning(f"hide_replay ignored: replay not open ({self._state()})")
+            return
+        log.info(f"hide_replay -> resume recording as a new segment ({self._state()})")
+        self._leave_replay()
         self.camera_manager.new_segment()
         self.camera_manager.start_cameras()
+
+    def _leave_replay(self):
         self.show_main()
         self.current_screen = 0
 
@@ -206,19 +248,35 @@ class MainWindow(QMainWindow):
             self.stop_recording()
 
     def start_recording(self):
-        if not self.camera_manager.is_recording:
-            self.camera_manager.release_records()
-            self.camera_manager.reset_segments()
+        if self.camera_manager.is_recording:
+            log.info(f"start_recording ignored: already recording ({self._state()})")
+            return
+        if self.current_screen == 2:
+            # A new fight started while the last replay was still open. This used
+            # to delete the files under the open player and start recording with
+            # the replay still shown; closing it later then started a 2nd pipeline.
+            log.warning(f"start_recording while replay is open -> closing replay first ({self._state()})")
+            self._leave_replay()
+        elif self.current_screen == 1:
+            log.warning(f"start_recording while settings are open -> closing settings first ({self._state()})")
+            self.hide_settings()
 
-            self.camera_manager.fight_num = str(time())[6: 12]
-            self.camera_manager.start_cameras()
+        self.camera_manager.release_records()
+        self.camera_manager.reset_segments()
+
+        self.camera_manager.fight_num = str(time())[6: 12]
+        log.info(f"start_recording fight={self.camera_manager.fight_num} ({self._state()})")
+        self.camera_manager.start_cameras()
 
     def stop_recording(self):
         if self.delayed_stop_timer.isActive():
             self.delayed_stop_timer.stop()
 
         if self.camera_manager.is_recording:
+            log.info(f"stop_recording ({self._state()})")
             self.camera_manager.stop_cameras()
+        else:
+            log.info(f"stop_recording ignored: not recording ({self._state()})")
 
     def toggle_fullscreen(self):
         if self.isFullScreen():
@@ -241,6 +299,7 @@ class MainWindow(QMainWindow):
         want = self.is_mirror and self.current_screen == 2
         if want != self.closeup_active:
             self.closeup_active = want
+            log.info(f"livestream closeup -> {want}")
             self.hub.set_livestream_closeup(want)
 
     def resizeEvent(self, event):
@@ -281,6 +340,7 @@ class MainWindow(QMainWindow):
         if self.closeup_active:
             self.hub.set_livestream_closeup(False)
             self.closeup_active = False
+        log.info(f"Main window closing ({self._state()})")
         # Stop all video streams on exit
         self.camera_manager.stop()
         self.settings_screen.stop()

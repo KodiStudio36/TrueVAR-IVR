@@ -39,6 +39,8 @@ class ZoomableVideoWidget(QGraphicsView):
         self.mediaPlayer = QMediaPlayer(self, QMediaPlayer.VideoSurface)
         self.mediaPlayer.setVideoOutput(self.videoItem)
         self.mediaPlayer.mediaStatusChanged.connect(self.statusChanged)
+        self.mediaPlayer.error.connect(self._on_player_error)
+        self._current_path = None
 
         # Set some initial zoom factor
         self.zoom_factor = 1.0
@@ -130,7 +132,15 @@ class ZoomableVideoWidget(QGraphicsView):
         if event.button() == Qt.LeftButton:
             self.dragging = False
 
+    def _on_player_error(self, code=None):
+        # Only errorString() here: on PyQt5 `error` is shadowed by the signal.
+        log.error(f"Replay player error: {self.mediaPlayer.errorString()} "
+                  f"(code {code}) file={self._current_path}")
+
     def statusChanged(self, status):
+        if status in (QMediaPlayer.InvalidMedia, QMediaPlayer.StalledMedia):
+            log.error(f"Replay media status {'InvalidMedia' if status == QMediaPlayer.InvalidMedia else 'StalledMedia'} "
+                      f"file={self._current_path} — file unfinalized (missing AVI index) or empty?")
         if status == QMediaPlayer.EndOfMedia:
             #load back media
             self.load_video(self.filename, self.mediaPlayer.duration())
@@ -172,7 +182,14 @@ class ZoomableVideoWidget(QGraphicsView):
 
     def load_video(self, filename, position=None):
         self.filename = filename
-        self.mediaPlayer.setMedia(QMediaContent(QUrl.fromLocalFile(self.camera_manager.get_filepath(filename, self.segments))))
+        path = self.camera_manager.get_filepath(filename, self.segments)
+        if path != self._current_path:
+            size = os.path.getsize(path) if os.path.exists(path) else -1
+            log.log(logging.INFO if size > 0 else logging.ERROR,
+                    f"Replay load camera {filename} segment {self.segments}: "
+                    f"{'MISSING' if size < 0 else f'{size / 1e6:.1f} MB'} {path}")
+        self._current_path = path
+        self.mediaPlayer.setMedia(QMediaContent(QUrl.fromLocalFile(path)))
 
         self.mediaPlayer.play()
         self.mediaPlayer.pause()
@@ -246,7 +263,9 @@ class ScoreboardPlayer(QStackedWidget):
             self.setCurrentWidget(self.placeholder)
             return
 
-        self._url = QUrl.fromLocalFile(self.camera_manager.get_scoreboard_filepath(segment))
+        path = self.camera_manager.get_scoreboard_filepath(segment)
+        log.info(f"Replay load scoreboard segment {segment}: {os.path.getsize(path) / 1e6:.1f} MB {path}")
+        self._url = QUrl.fromLocalFile(path)
         self._loaded = True
         self._reload()
         self.setCurrentWidget(self.video)
