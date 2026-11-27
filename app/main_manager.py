@@ -21,6 +21,17 @@ class MainManager(QObject):
 
     Inbound state:
         mirror_changed       — {"is_mirror": bool} → mirror_changed_signal
+
+    Recording lifecycle (driven by the core from the scoreboard):
+        start_recording      — {"match_id": str|None} on match load (NEW_FIGHT)
+        stop_recording       — {"delay_s": float, "match_id": str} after the winner
+        suspend_recording    — core is about to rebuild its pipeline (shm sockets
+                               close): finalize the files now, answered with
+                               recording_suspended
+        resume_recording     — core pipeline is back: continue as a new segment
+
+    On every core (re)connect the app sends 'state' so the core never has to
+    guess whether a recording is running.
     """
 
     # UI navigation
@@ -29,18 +40,26 @@ class MainManager(QObject):
     show_replay_signal   = pyqtSignal()
     hide_replay_signal   = pyqtSignal()
 
-    # Recording control
-    toggle_recording_signal = pyqtSignal()
-    start_recording_signal  = pyqtSignal()
-    stop_recording_signal   = pyqtSignal()
+    # Recording control (start/stop carry the core's data dict)
+    toggle_recording_signal  = pyqtSignal()
+    start_recording_signal   = pyqtSignal(dict)
+    stop_recording_signal    = pyqtSignal(dict)
+    suspend_recording_signal = pyqtSignal()
+    resume_recording_signal  = pyqtSignal()
 
     # External screen state pushed by the core
     mirror_changed_signal = pyqtSignal(bool)
 
-    _INBOUND_EVENT_MAP = {
+    # Signals emitted with the message's data dict
+    _INBOUND_DATA_EVENT_MAP = {
         'start_recording':  'start_recording_signal',
         'stop_recording':   'stop_recording_signal',
-        'toggle_recording': 'toggle_recording_signal',
+    }
+
+    _INBOUND_EVENT_MAP = {
+        'toggle_recording':  'toggle_recording_signal',
+        'suspend_recording': 'suspend_recording_signal',
+        'resume_recording':  'resume_recording_signal',
         'show_replay':      'show_replay_signal',
         'hide_replay':      'hide_replay_signal',
         'show_settings':    'show_settings_signal',
@@ -58,6 +77,9 @@ class MainManager(QObject):
         self._ws.settings_received.connect(self._on_ws_settings)
 
         self.is_mirror = False
+        # Set by MainWindow: returns the dict sent as 'state' on every connect.
+        self.state_provider = None
+        self._ws.add_connect_hook(self.send_state)
 
         # Mirror recording state to the core automatically
         cam: CameraManager = Injector.find(CameraManager)
@@ -76,6 +98,12 @@ class MainManager(QObject):
             if event_name == 'mirror_changed':
                 self.is_mirror = bool((data or {}).get('is_mirror', False))
                 self.mirror_changed_signal.emit(self.is_mirror)
+                return
+
+            signal_attr = self._INBOUND_DATA_EVENT_MAP.get(event_name)
+            if signal_attr:
+                log.info(f"Handling core command '{event_name}' {data or ''}")
+                getattr(self, signal_attr).emit(dict(data or {}))
                 return
 
             signal_attr = self._INBOUND_EVENT_MAP.get(event_name)
@@ -111,12 +139,29 @@ class MainManager(QObject):
     # ------------------------------------------------------------------ outbound
 
     def _on_recording_changed(self, is_recording: bool):
+        from app.camera_manager import CameraManager
+        cam = Injector.find(CameraManager)
         if is_recording:
-            from app.camera_manager import CameraManager
-            fight_num = Injector.find(CameraManager).fight_num
-            self._ws.send_event('recording_started', {'fight_num': fight_num})
+            self._ws.send_event('recording_started', {'fight_num': cam.fight_num,
+                                                      'match_id': cam.match_id,
+                                                      'segment': cam.segments})
         else:
-            self._ws.send_event('recording_stopped')
+            self._ws.send_event('recording_stopped', {'fight_num': cam.fight_num,
+                                                      'match_id': cam.match_id,
+                                                      'segment': cam.segments})
+
+    def send_state(self):
+        """Runs on the WS thread when the core connects (connect hook)."""
+        provider = self.state_provider
+        if provider is None:
+            return
+        try:
+            self._ws.send_event('state', provider())
+        except Exception:
+            log.exception("Could not send state to the core")
+
+    def notify_recording_suspended(self, was_recording: bool):
+        self._ws.send_event('recording_suspended', {'was_recording': bool(was_recording)})
 
     def _on_diagnostics(self, stats: dict):
         self._ws.send_event('diagnostics', stats)

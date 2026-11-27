@@ -18,6 +18,13 @@ log = logging.getLogger(__name__)
 
 SCREEN_NAMES = {0: "main", 1: "settings", 2: "replay"}
 
+# Record key: start/stop needs two presses within this window (a single
+# accidental press used to start/stop the recording mid-fight).
+DOUBLE_TAP_S = 0.8
+# After a toggle, presses are ignored for this long (start/stop takes a moment
+# and a third press must not arm the next toggle right away).
+RECORD_COOLDOWN_S = 1.5
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -28,7 +35,17 @@ class MainWindow(QMainWindow):
 
         self.last_replay_time = 0.0
         self.last_record_time = 0.0
+        self.last_record_tap = 0.0
         self.last_mirror_time = 0.0
+
+        # Recording lifecycle (see start_recording / stop_recording):
+        #   session_ended       the match is over (stopped after the winner, or by
+        #                       a core stop): closing a replay must NOT resume
+        #   suspended           recording paused while the core rebuilds its pipeline
+        #   resume_after_replay closing the replay continues recording (new segment)
+        self.session_ended = False
+        self.suspended = False
+        self.resume_after_replay = False
 
         # External screen state (pushed by the core) and whether we've asked
         # the livestream for a close-up of the replay.
@@ -54,13 +71,17 @@ class MainWindow(QMainWindow):
         self.screen_manager.hide_replay_signal.connect(self.hide_replay)
         
         self.screen_manager.toggle_recording_signal.connect(self.toggle_recording)
-        self.screen_manager.start_recording_signal.connect(self.start_recording)
-        self.screen_manager.stop_recording_signal.connect(self.stop_recording)
+        self.screen_manager.start_recording_signal.connect(self._on_core_start_recording)
+        self.screen_manager.stop_recording_signal.connect(self._on_core_stop_recording)
+        self.screen_manager.suspend_recording_signal.connect(self.suspend_recording)
+        self.screen_manager.resume_recording_signal.connect(self.resume_recording)
         self.screen_manager.mirror_changed_signal.connect(self.update_screen_indicator)
+        self.screen_manager.state_provider = self.get_state
 
+        # Match end: the core sends stop_recording with delay_s after the winner.
         self.delayed_stop_timer = QTimer(self)
         self.delayed_stop_timer.setSingleShot(True)
-        self.delayed_stop_timer.timeout.connect(self.stop_recording)
+        self.delayed_stop_timer.timeout.connect(self._on_delayed_stop)
 
         self.stacked_widget.addWidget(self.main_screen)
         self.stacked_widget.addWidget(self.settings_screen)
@@ -129,12 +150,10 @@ class MainWindow(QMainWindow):
 
                 self.last_replay_time = current_time
 
-        if key_sequence == QKeySequence(self.key_bind_manager.record_key) and self.current_screen == 0:
+        if (key_sequence == QKeySequence(self.key_bind_manager.record_key)
+                and self.current_screen == 0 and not event.isAutoRepeat()):
             if not self.camera_manager.auto_record:
-                if current_time - self.last_record_time >= 2.0:
-                    self.toggle_recording()
-
-                    self.last_record_time = current_time
+                self._record_key_tapped(current_time)
             else:
                 self.show_toast_message("Manual recording disabled (Auto-Record is ON)")
 
@@ -172,9 +191,42 @@ class MainWindow(QMainWindow):
     # screen check of its own, so each action validates the current state and
     # logs what it did or why it refused.
 
+    def _record_key_tapped(self, now):
+        """Start/stop recording needs a double tap of the record key."""
+        if now - self.last_record_time < RECORD_COOLDOWN_S:
+            return
+        if now - self.last_record_tap <= DOUBLE_TAP_S:
+            self.last_record_tap = 0.0
+            self.last_record_time = now
+            self.toast_label.setVisible(False)
+            log.info(f"record key double tap -> toggle recording ({self._state()})")
+            self.toggle_recording()
+            return
+        self.last_record_tap = now
+        action = "stop" if self.camera_manager.is_recording else "start"
+        key = self.key_bind_manager.record_key
+        self.show_toast_message(f"Press {key} again to {action} recording",
+                                duration_ms=int(DOUBLE_TAP_S * 1000))
+
     def _state(self):
+        cam = self.camera_manager
         return (f"screen={SCREEN_NAMES.get(self.current_screen, self.current_screen)} "
-                f"recording={self.camera_manager.is_recording} segment={self.camera_manager.segments}")
+                f"recording={cam.is_recording} match={cam.match_id} segment={cam.segments}"
+                f"{' suspended' if self.suspended else ''}{' ended' if self.session_ended else ''}")
+
+    def get_state(self) -> dict:
+        """Sent to the core on every connect (runs on the WS thread: reads only)."""
+        cam = self.camera_manager
+        return {
+            "is_recording": bool(cam.is_recording),
+            "fight_num": cam.fight_num,
+            "match_id": cam.match_id,
+            "segment": cam.segments,
+            "screen": SCREEN_NAMES.get(self.current_screen, str(self.current_screen)),
+            "suspended": self.suspended,
+            "session_ended": self.session_ended,
+            "stop_pending": self.delayed_stop_timer.isActive(),
+        }
 
     def show_settings(self):
         if self.current_screen == 2:
@@ -182,6 +234,10 @@ class MainWindow(QMainWindow):
             # replay_closed was never sent and recording never resumed.
             log.warning(f"show_settings refused: replay is open ({self._state()})")
             self.show_toast_message("Close the replay first")
+            return
+        if self.suspended:
+            log.info(f"show_settings refused: recording suspended for a core pipeline rebuild ({self._state()})")
+            self.show_toast_message("Settings can't be open while recording")
             return
         if not self.camera_manager.is_recording:
             log.info(f"show_settings ({self._state()})")
@@ -207,19 +263,32 @@ class MainWindow(QMainWindow):
         if self.current_screen == 2:
             log.info(f"show_replay ignored: already open ({self._state()})")
             return
-        if self.camera_manager.is_recording:
+        if self.current_screen == 1:
+            log.warning(f"show_replay refused: settings are open ({self._state()})")
+            self.show_toast_message("Close the settings first")
+            return
+        was_recording = self.camera_manager.is_recording
+        if was_recording:
             log.info(f"show_replay ({self._state()})")
             self.camera_manager.stop_cameras()
-            self.replay_screen.start()
-            self.stacked_widget.setCurrentWidget(self.replay_screen)
-            self.current_screen = 2
-
-            # emit start of ivr
-            self.screen_manager.notify_replay_opened()
-            self.update_closeup()
+        elif self.camera_manager.has_recording():
+            # Recording already stopped (match ended / suspended for a core
+            # rebuild): the finished files can still be reviewed.
+            log.info(f"show_replay of the finished recording ({self._state()})")
         else:
-            log.warning(f"show_replay refused: not recording ({self._state()})")
+            log.warning(f"show_replay refused: nothing recorded ({self._state()})")
             self.show_toast_message("Video Replay can't be open without recording")
+            return
+
+        # Closing the replay continues the recording only if the match is still on.
+        self.resume_after_replay = (was_recording or self.suspended) and not self.session_ended
+        self.replay_screen.start()
+        self.stacked_widget.setCurrentWidget(self.replay_screen)
+        self.current_screen = 2
+
+        # emit start of ivr
+        self.screen_manager.notify_replay_opened()
+        self.update_closeup()
 
     def hide_replay(self):
         if self.current_screen != 2:
@@ -227,8 +296,16 @@ class MainWindow(QMainWindow):
             # top of the running one (old one leaked, kept recording/holding shm).
             log.warning(f"hide_replay ignored: replay not open ({self._state()})")
             return
-        log.info(f"hide_replay -> resume recording as a new segment ({self._state()})")
         self._leave_replay()
+        if self.session_ended or not self.resume_after_replay:
+            log.info(f"hide_replay -> recording NOT resumed (match ended / was not recording) ({self._state()})")
+            return
+        if self.suspended:
+            # resume_recording from the core starts it once the pipeline is back
+            log.info(f"hide_replay -> recording resumes when the core pipeline is back ({self._state()})")
+            return
+        log.info(f"hide_replay -> resume recording as a new segment ({self._state()})")
+        self.resume_after_replay = False
         self.camera_manager.new_segment()
         self.camera_manager.start_cameras()
 
@@ -247,10 +324,89 @@ class MainWindow(QMainWindow):
         else:
             self.stop_recording()
 
-    def start_recording(self):
-        if self.camera_manager.is_recording:
+    # ------------------------------------------------------------------ core-driven lifecycle
+
+    def _on_core_start_recording(self, data: dict):
+        """Core: a match was loaded on the scoreboard (NEW_FIGHT)."""
+        match_id = data.get("match_id")
+        self.start_recording(match_id=str(match_id) if match_id not in (None, "") else None)
+
+    def _on_core_stop_recording(self, data: dict):
+        """Core: the winner was decided -> stop after delay_s (0 = now)."""
+        match_id = data.get("match_id")
+        match_id = str(match_id) if match_id not in (None, "") else None
+        cam_match = self.camera_manager.match_id
+        if match_id is not None and cam_match is not None and match_id != cam_match:
+            log.warning(f"stop_recording for match {match_id} ignored: recording match {cam_match} "
+                        f"({self._state()})")
+            return
+        try:
+            delay_s = max(0.0, float(data.get("delay_s") or 0))
+        except (TypeError, ValueError):
+            delay_s = 0.0
+        if delay_s > 0:
+            log.info(f"stop_recording scheduled in {delay_s:.1f}s ({self._state()})")
+            self.delayed_stop_timer.start(int(delay_s * 1000))
+        else:
+            self.session_ended = True
+            self.stop_recording()
+
+    def _on_delayed_stop(self):
+        log.info(f"match end delay elapsed -> stop recording ({self._state()})")
+        self.session_ended = True
+        self.stop_recording()
+
+    def suspend_recording(self):
+        """Core is about to stop its pipeline (shm sockets close). Finalize the
+        files NOW, while the sources are still alive, so the AVI index gets
+        written; the core waits for recording_suspended before it continues."""
+        was_recording = self.camera_manager.is_recording
+        if was_recording:
+            log.warning(f"suspend_recording: core pipeline rebuild -> finalizing segment ({self._state()})")
+            self.camera_manager.stop_cameras()
+            self.suspended = True
+        else:
+            log.info(f"suspend_recording: nothing recording ({self._state()})")
+        self.screen_manager.notify_recording_suspended(was_recording)
+
+    def resume_recording(self):
+        """Core pipeline is back: continue the suspended recording as a new segment."""
+        if not self.suspended:
+            log.info(f"resume_recording ignored: not suspended ({self._state()})")
+            return
+        self.suspended = False
+        if self.session_ended:
+            log.info(f"resume_recording ignored: match ended ({self._state()})")
+            return
+        if self.current_screen == 2:
+            log.info(f"resume_recording: replay open -> resumes when it closes ({self._state()})")
+            self.resume_after_replay = True
+            return
+        log.info(f"resume_recording -> new segment ({self._state()})")
+        self.camera_manager.new_segment()
+        self.camera_manager.start_cameras()
+
+    # ------------------------------------------------------------------ start / stop
+
+    def start_recording(self, match_id=None):
+        cam = self.camera_manager
+        same_match = match_id is not None and match_id == cam.match_id
+        if same_match and not self.session_ended:
+            # NEW_FIGHT repeated for the running match (scoreboard resent the
+            # match data): never wipe its recording.
+            log.info(f"start_recording ignored: match {match_id} already in progress ({self._state()})")
+            return
+        if cam.is_recording and match_id is None:
             log.info(f"start_recording ignored: already recording ({self._state()})")
             return
+
+        # A pending stop belongs to the previous match: it must not stop this one.
+        self.delayed_stop_timer.stop()
+        if cam.is_recording:
+            log.warning(f"start_recording for new match {match_id} while recording match "
+                        f"{cam.match_id} -> finalizing the old recording first ({self._state()})")
+            cam.stop_cameras()
+
         if self.current_screen == 2:
             # A new fight started while the last replay was still open. This used
             # to delete the files under the open player and start recording with
@@ -261,16 +417,22 @@ class MainWindow(QMainWindow):
             log.warning(f"start_recording while settings are open -> closing settings first ({self._state()})")
             self.hide_settings()
 
-        self.camera_manager.release_records()
-        self.camera_manager.reset_segments()
+        self.session_ended = False
+        self.suspended = False
+        self.resume_after_replay = False
+        cam.release_records()
+        cam.reset_segments()
 
-        self.camera_manager.fight_num = str(time())[6: 12]
-        log.info(f"start_recording fight={self.camera_manager.fight_num} ({self._state()})")
-        self.camera_manager.start_cameras()
+        cam.match_id = match_id
+        cam.fight_num = str(time())[6: 12]
+        log.info(f"start_recording fight={cam.fight_num} ({self._state()})")
+        cam.start_cameras()
 
     def stop_recording(self):
         if self.delayed_stop_timer.isActive():
             self.delayed_stop_timer.stop()
+        # A stop while suspended: nothing to resume later.
+        self.suspended = False
 
         if self.camera_manager.is_recording:
             log.info(f"stop_recording ({self._state()})")
@@ -322,7 +484,7 @@ class MainWindow(QMainWindow):
 
         super().resizeEvent(event)
 
-    def show_toast_message(self, message):
+    def show_toast_message(self, message, duration_ms=2000):
         """Show a temporary toast message."""
         self.toast_label.setText(message)
         self.toast_label.adjustSize()
@@ -332,8 +494,14 @@ class MainWindow(QMainWindow):
         )
         self.toast_label.setVisible(True)
 
-        # Hide the toast after 2 seconds
-        QTimer.singleShot(2000, lambda: self.toast_label.setVisible(False))
+        # Hide the toast after duration_ms (only if no newer toast replaced it)
+        self._toast_id = getattr(self, "_toast_id", 0) + 1
+        toast_id = self._toast_id
+        QTimer.singleShot(duration_ms, lambda: self._hide_toast(toast_id))
+
+    def _hide_toast(self, toast_id):
+        if toast_id == getattr(self, "_toast_id", 0):
+            self.toast_label.setVisible(False)
 
     def closeEvent(self, event):
         # Don't leave the livestream stuck on the close-up

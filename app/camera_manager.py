@@ -66,6 +66,7 @@ class CameraManager(SettingsManager, QObject):
 
         self.is_recording = False
         self.fight_num    = "0"
+        self.match_id     = None   # scoreboard match this recording belongs to (None = manual)
         self.segments     = 0
         self.pipeline     = None
 
@@ -387,6 +388,13 @@ class CameraManager(SettingsManager, QObject):
 
     def get_scoreboard_filepath(self, segment):
         return f"{records_path}/id{self.fight_num}_scoreboard_segment{segment}.avi"
+
+    def has_recording(self, segment=None):
+        """True if at least one camera file of the segment exists (default: the
+        current one), i.e. a replay can be opened without a running recording."""
+        segment = self.segments if segment is None else segment
+        return any(os.path.exists(self.get_filepath(idx, segment))
+                   for idx in range(1, self.camera_count + 1))
 
     def has_scoreboard_recording(self, segment):
         return os.path.exists(self.get_scoreboard_filepath(segment))
