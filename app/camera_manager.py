@@ -1,6 +1,7 @@
 # app/camera_manager.py
 from PyQt5.QtCore import pyqtSignal, QObject, QTimer
 import os
+import re
 import glob
 import logging
 import time
@@ -395,6 +396,39 @@ class CameraManager(SettingsManager, QObject):
         segment = self.segments if segment is None else segment
         return any(os.path.exists(self.get_filepath(idx, segment))
                    for idx in range(1, self.camera_count + 1))
+
+    _RECORD_FILE = re.compile(r"^id(?P<fight>.+)_camera(?P<cam>\d+)_segment(?P<seg>\d+)\.avi$")
+    MIN_PLAYABLE_BYTES = 64 * 1024     # smaller = a recording that never really started
+
+    def load_last_recording(self) -> bool:
+        """Point fight_num/segments at the newest recording on disk, so a replay
+        can be opened when nothing is recording (e.g. after an IVR restart,
+        when fight_num/segments were reset). Returns False if there is none.
+        Only call while not recording."""
+        if self.is_recording:
+            return False
+        newest = {}   # fight -> (latest mtime, highest playable segment)
+        for path in glob.glob(os.path.join(records_path, "*.avi")):
+            m = self._RECORD_FILE.match(os.path.basename(path))
+            if not m:
+                continue
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            if st.st_size < self.MIN_PLAYABLE_BYTES:
+                continue
+            fight, seg = m.group("fight"), int(m.group("seg"))
+            mtime, best_seg = newest.get(fight, (0.0, -1))
+            newest[fight] = (max(mtime, st.st_mtime), max(best_seg, seg))
+        if not newest:
+            log.info("No previous recording found on disk")
+            return False
+        fight, (_, seg) = max(newest.items(), key=lambda kv: kv[1][0])
+        self.fight_num = fight
+        self.segments = seg
+        log.info(f"Loaded last recording from disk: fight={fight} segments 0..{seg}")
+        return True
 
     def has_scoreboard_recording(self, segment):
         return os.path.exists(self.get_scoreboard_filepath(segment))

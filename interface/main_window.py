@@ -275,9 +275,13 @@ class MainWindow(QMainWindow):
             # Recording already stopped (match ended / suspended for a core
             # rebuild): the finished files can still be reviewed.
             log.info(f"show_replay of the finished recording ({self._state()})")
+        elif self.camera_manager.load_last_recording():
+            # Nothing known in memory (IVR restarted, failed start): open the
+            # newest recording on disk instead.
+            log.info(f"show_replay of the last recording on disk ({self._state()})")
         else:
             log.warning(f"show_replay refused: nothing recorded ({self._state()})")
-            self.show_toast_message("Video Replay can't be open without recording")
+            self.show_toast_message("No recording to replay yet")
             return
 
         # Closing the replay continues the recording only if the match is still on.
