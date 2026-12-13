@@ -1,11 +1,12 @@
 # interface/main_window.py
-from PyQt5.QtWidgets import QMainWindow, QStackedWidget, QLabel
+from PyQt5.QtWidgets import QMainWindow, QStackedWidget, QLabel, QWidget
 from PyQt5.QtCore import QTimer, Qt, pyqtSlot
 from PyQt5.QtGui import QKeySequence, QFont
 from interface.main_screen import MainScreen
 from interface.settings_screen import SettingsScreen
 from interface.replay_screen import ReplayScreen
 from interface.styles import APP_STYLESHEET, COLORS
+from interface.alert_banner import AlertBanner
 from time import time
 import logging
 
@@ -13,6 +14,7 @@ from app.injector import Injector
 from app.key_bind_manager import KeyBindManager
 from app.main_manager import MainManager
 from app.camera_manager import CameraManager
+from app.detection_manager import DetectionManager
 
 log = logging.getLogger(__name__)
 
@@ -68,6 +70,8 @@ class MainWindow(QMainWindow):
         self.screen_manager.show_settings_signal.connect(self.show_settings)
         self.screen_manager.hide_settings_signal.connect(self.hide_settings)
         self.screen_manager.show_replay_signal.connect(self.show_replay)
+        # requests = [(side, reason), ...]: not used by the replay yet
+        self.main_screen.replay_requested.connect(self._user_open_replay)
         self.screen_manager.hide_replay_signal.connect(self.hide_replay)
         
         self.screen_manager.toggle_recording_signal.connect(self.toggle_recording)
@@ -119,6 +123,21 @@ class MainWindow(QMainWindow):
 
         self.setCentralWidget(self.stacked_widget)
 
+        # Problem alerts (yellow banner, main screen only: it would cover the
+        # replay and the settings the operator uses to fix the problem)
+        # While an alert is up, a see-through black layer covers the main
+        # screen: it dims it and swallows the clicks, so no request button can
+        # open the replay. (The settings key still works.)
+        self.alert_dim = QWidget(self)
+        self.alert_dim.setAttribute(Qt.WA_StyledBackground, True)
+        self.alert_dim.setStyleSheet("background-color: rgba(0, 0, 0, 170);")
+        self.alert_dim.hide()
+        self.alert_banner = AlertBanner(self)
+        self.detection: DetectionManager = Injector.find(DetectionManager)
+        self.detection.alerts_changed.connect(self.update_alert_banner)
+        self.stacked_widget.currentChanged.connect(lambda _: self.update_alert_banner())
+        self.detection.start()
+
         # TODO: self.toggle_fullscreen()
 
         self.resizeEvent(None)
@@ -143,7 +162,7 @@ class MainWindow(QMainWindow):
         if key_sequence == QKeySequence(self.key_bind_manager.replay_key):
             if current_time - self.last_replay_time >= 2.0:
                 if self.current_screen == 0:
-                    self.show_replay()
+                    self._user_open_replay()
 
                 elif self.current_screen == 2:
                     self.hide_replay()
@@ -259,7 +278,9 @@ class MainWindow(QMainWindow):
         self.show_main()
         self.current_screen = 0
 
-    def show_replay(self):
+    def show_replay(self, requests=None):
+        """requests: [(side, reason), ...] when opened from the request
+        buttons - shown on the replay screen. None from the key / the core."""
         if self.current_screen == 2:
             log.info(f"show_replay ignored: already open ({self._state()})")
             return
@@ -286,6 +307,7 @@ class MainWindow(QMainWindow):
 
         # Closing the replay continues the recording only if the match is still on.
         self.resume_after_replay = (was_recording or self.suspended) and not self.session_ended
+        self.replay_screen.set_requests(requests or [])
         self.replay_screen.start()
         self.stacked_widget.setCurrentWidget(self.replay_screen)
         self.current_screen = 2
@@ -486,7 +508,32 @@ class MainWindow(QMainWindow):
             (self.height() - self.toast_label.height()) // 2
         )
 
+        if hasattr(self, "alert_banner"):
+            self.alert_dim.setGeometry(self.rect())
+            self.alert_banner.place()
+
         super().resizeEvent(event)
+
+    def update_alert_banner(self, *_):
+        alerts = self.detection.alerts
+        self.alert_banner.set_alerts(alerts)
+        show = bool(alerts) and self.stacked_widget.currentWidget() is self.main_screen
+        if show:
+            self.alert_dim.setGeometry(self.rect())
+            self.alert_dim.raise_()
+            self.alert_banner.place()          # raises the banner above the dim layer
+            self.toast_label.raise_()
+        self.alert_dim.setVisible(show)
+        self.alert_banner.setVisible(show)
+
+    def _user_open_replay(self, requests=None):
+        """Replay opened by the operator (request buttons / replay key):
+        not while an alert is shown. Commands from the core are not blocked."""
+        if self.detection.alerts:
+            log.warning(f"replay blocked: alert active {[a[0] for a in self.detection.alerts]} "
+                        f"({self._state()})")
+            return
+        self.show_replay(requests)
 
     def show_toast_message(self, message, duration_ms=2000):
         """Show a temporary toast message."""

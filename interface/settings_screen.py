@@ -18,6 +18,20 @@ from app.injector import Injector
 from app.key_bind_manager import KeyBindManager
 from app.main_manager import MainManager
 from app.camera_manager import CameraManager
+from app.detection_manager import (
+    DetectionManager, CORE_DISCONNECTED, NO_INPUT, NOT_RECORDING
+)
+
+DETECTION_OPTIONS = [
+    (CORE_DISCONNECTED, "Not connected to TrueVAR Core",
+     "Alert when the Video Replay has no connection to TrueVAR Core."),
+    (NO_INPUT, "No video input",
+     "Alert when a camera (or the scoreboard) sends no video: its shm socket is missing, "
+     "or frames stopped coming while recording."),
+    (NOT_RECORDING, "Not recording during a match",
+     "Alert when the Core started a match but the Video Replay is not recording. "
+     "Needs \"Not connected to TrueVAR Core\": only the Core knows a match started."),
+]
 
 class SettingsScreen(QWidget):
     def __init__(self):
@@ -25,6 +39,7 @@ class SettingsScreen(QWidget):
         self.key_bind_manager: KeyBindManager = Injector.find(KeyBindManager)
         self.camera_manager: CameraManager = Injector.find(CameraManager)
         self.hub: MainManager = Injector.find(MainManager)
+        self.detection: DetectionManager = Injector.find(DetectionManager)
         self.video_widgets = []
         self.is_update = False
         self.init_ui()
@@ -50,6 +65,54 @@ class SettingsScreen(QWidget):
         self.key_bind_settings_tab = QWidget()
         self.init_key_binding_tab()
         self.tabs.addTab(self.key_bind_settings_tab, "Key Binds")
+
+        self.detection_tab = QWidget()
+        self.init_detection_tab()
+        self.tabs.addTab(self.detection_tab, "Detection")
+
+    def init_detection_tab(self):
+        outer_layout = QVBoxLayout(self.detection_tab)
+        outer_layout.setContentsMargins(16, 16, 16, 16)
+
+        card = QFrame()
+        card.setObjectName("card")
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(24, 24, 24, 24)
+        layout.setSpacing(18)
+
+        title = QLabel("DETECT")
+        title.setObjectName("sectionTitle")
+        title.setStyleSheet("background: transparent;")
+        layout.addWidget(title)
+
+        self.detection_boxes = {}
+        for check, name, description in DETECTION_OPTIONS:
+            box = QCheckBox(name)
+            box.setStyleSheet("font-size: 16px; font-weight: 700; background: transparent;")
+            box.setChecked(self.detection.enabled[check])
+            box.toggled.connect(lambda on, c=check: self.set_detection(c, on))
+            info = QLabel(description)
+            info.setWordWrap(True)
+            info.setStyleSheet(f"color: {COLORS['text_secondary']}; font-size: 13px; margin-left: 26px;"
+                               " background: transparent;")
+            row = QVBoxLayout()
+            row.setSpacing(4)
+            row.addWidget(box)
+            row.addWidget(info)
+            layout.addLayout(row)
+            self.detection_boxes[check] = box
+        self._sync_detection_boxes()
+
+        outer_layout.addWidget(card)
+        outer_layout.addStretch(1)
+
+    def set_detection(self, check, on):
+        self.detection.set_enabled(check, on)
+        self._sync_detection_boxes()
+
+    def _sync_detection_boxes(self):
+        # "Not recording" only makes sense while the core is watched
+        self.detection_boxes[NOT_RECORDING].setEnabled(self.detection.enabled[CORE_DISCONNECTED])
 
     def init_key_binding_tab(self):
         outer_layout = QVBoxLayout(self.key_bind_settings_tab)

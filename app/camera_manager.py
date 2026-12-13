@@ -60,6 +60,7 @@ class CameraManager(SettingsManager, QObject):
     delete_records = Setting(True)
     auto_record    = Setting(False)
     is_scoreboard  = Setting(False)   # pushed from core's CameraSettings.is_scoreboard
+    replay_start_from_end_s = Setting(10.0)   # a replay opens this many seconds before the end
 
     def __init__(self):
         SettingsManager.__init__(self)
@@ -449,6 +450,19 @@ class CameraManager(SettingsManager, QObject):
             log.warning("Scoreboard enabled but no scoreboard socket found — recording cameras only.")
             return False
         return True
+
+    def input_problems(self):
+        """Labels of the sources that have no video input right now.
+        Recording: sources whose shm input stalled or errored. Not recording:
+        sources whose core shm socket does not exist."""
+        if self.is_recording:
+            return [s.label for s in self._streams.values()
+                    if s.stalled["shm_in"] or s.error]
+        expected = list(range(1, self.camera_count + 1))
+        if self.is_scoreboard:
+            expected.insert(0, 0)
+        return ["Scoreboard" if i == 0 else f"Camera {i}"
+                for i in expected if not os.path.exists(self._shm_socket(i))]
 
     def new_segment(self):
         self.segments += 1

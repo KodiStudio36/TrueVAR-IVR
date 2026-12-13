@@ -61,6 +61,11 @@ class WebSocketManager(QObject):
         )
         self._thread.start()
 
+    @property
+    def is_connected(self) -> bool:
+        """True while at least one core client is connected."""
+        return bool(self._clients)
+
     def add_connect_hook(self, fn: Callable[[], None]):
         """fn() runs on the asyncio thread every time the core connects."""
         self._connect_hooks.append(fn)
