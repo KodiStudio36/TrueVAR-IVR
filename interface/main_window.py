@@ -15,6 +15,7 @@ from app.key_bind_manager import KeyBindManager
 from app.main_manager import MainManager
 from app.camera_manager import CameraManager
 from app.detection_manager import DetectionManager
+from app.translations import STRINGS
 
 log = logging.getLogger(__name__)
 
@@ -166,6 +167,10 @@ class MainWindow(QMainWindow):
 
                 elif self.current_screen == 2:
                     self.hide_replay()
+                    # Closed with the key: the coaches stop seeing the screen.
+                    if self.is_mirror:
+                        log.info("replay closed with the key -> stop mirroring the screen")
+                        self.hub.stop_mirroring()
 
                 self.last_replay_time = current_time
 
@@ -311,9 +316,14 @@ class MainWindow(QMainWindow):
         self.replay_screen.start()
         self.stacked_widget.setCurrentWidget(self.replay_screen)
         self.current_screen = 2
+        self.place_screen_indicator()
 
         # emit start of ivr
-        self.screen_manager.notify_replay_opened()
+        self.screen_manager.notify_replay_opened([
+            {"side": side, "reason": reason, "label": STRINGS["en"].get(reason, reason)
+                .replace("-\n", "").replace("\n", " ")}
+            for side, reason in (requests or [])
+        ])
         self.update_closeup()
 
     def hide_replay(self):
@@ -338,6 +348,7 @@ class MainWindow(QMainWindow):
     def _leave_replay(self):
         self.show_main()
         self.current_screen = 0
+        self.place_screen_indicator()
 
         # emit end of ivr
         self.screen_manager.notify_replay_closed()
@@ -490,17 +501,25 @@ class MainWindow(QMainWindow):
             log.info(f"livestream closeup -> {want}")
             self.hub.set_livestream_closeup(want)
 
+    def place_screen_indicator(self):
+        """'Mirroring the screen': bottom-right just above the replay slider;
+        on the other screens top-right (bottom-right would cover the red
+        technical-review buttons)."""
+        label = self.screen_indicator_label
+        label.adjustSize()
+        x = self.width() - label.width() - 16
+        if self.current_screen == 2:
+            slider_top = self.height() - self.replay_screen.bottom_bar.height()
+            y = slider_top - label.height() - 4
+        else:
+            y = 48
+        label.move(x, y)
+        label.raise_()
+
     def resizeEvent(self, event):
         """Repositions the indicator label when the window size changes."""
         
-        # Make sure the indicator is positioned correctly in the top-right corner
-        self.screen_indicator_label.adjustSize()
-        
-        # Calculate position: top-right corner with a 10px margin
-        x = self.width() - self.screen_indicator_label.width() - 16
-        y = 48
-        
-        self.screen_indicator_label.move(x, y)
+        self.place_screen_indicator()
         
         # Also reposition the toast label if needed (good practice for resize)
         self.toast_label.move(

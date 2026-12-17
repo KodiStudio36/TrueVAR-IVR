@@ -166,8 +166,12 @@ class MainManager(QObject):
     def _on_diagnostics(self, stats: dict):
         self._ws.send_event('diagnostics', stats)
 
-    def notify_replay_opened(self):
-        self._ws.send_event('replay_opened')
+    def notify_replay_opened(self, requests=None):
+        """requests: [{"side": "blue"|"red"|"none", "reason": key, "label": English
+        text}, ...] - what was clicked on the main screen; [] when the replay
+        was opened with the key or by the core. The livestream shows the
+        replay only for a coach's request."""
+        self._ws.send_event('replay_opened', {'requests': list(requests or [])})
 
     def notify_replay_closed(self):
         self._ws.send_event('replay_closed')
@@ -179,6 +183,11 @@ class MainManager(QObject):
         """Sent when toggle_external_screen_key is pressed. The core's external
         screen toggles mirroring; the new state comes back as mirror_changed."""
         self._ws.send_event('toggle_external_screen')
+
+    def stop_mirroring(self):
+        """External screen back to extended (only if it is mirrored - the core
+        never turns mirroring ON for this)."""
+        self._ws.send_event('stop_mirroring')
 
     def set_livestream_closeup(self, active: bool):
         self._ws.send_event('livestream_closeup', {'active': bool(active)})
